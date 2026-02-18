@@ -8,6 +8,15 @@
 // build fails if shellapi.h is included before windows.h
 #include <shellapi.h>
 // clang-format on
+#include <strsafe.h>
+
+#ifndef ARRAYSIZE
+#define ARRAYSIZE(a) (sizeof(a)/sizeof((a)[0]))
+#endif
+// std C
+#include <stdlib.h>
+#include <string.h>
+
 
 // local includes
 #include "tray.h"
@@ -41,6 +50,11 @@ static HWND hwnd;
 static HMENU hmenu = NULL;
 static void (*notification_cb)() = 0;
 static UINT wm_taskbarcreated;
+static struct tray *g_tray = NULL;  // remember last tray so we can re-apply after Explorer restarts
+// Stable identity for our notify icon (helps after Explorer restarts and avoids duplicates).
+static const GUID kTrayGuid =
+  {0xC1A1C4E1, 0x7C42, 0x4DB4, {0x93, 0xB4, 0x2E, 0x9E, 0x0D, 0x7A, 0x8E, 0x31}};
+static HMENU _tray_menu(struct tray_menu *m, UINT *id);
 
 static struct icon_info *icon_infos;
 static int icon_info_count;
@@ -53,37 +67,75 @@ static LRESULT CALLBACK _tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
     case WM_DESTROY:
       PostQuitMessage(0);
       return 0;
-    case WM_TRAY_CALLBACK_MESSAGE:
-      if (lparam == WM_LBUTTONUP || lparam == WM_RBUTTONUP) {
-        POINT p;
-        GetCursorPos(&p);
-        SetForegroundWindow(hwnd);
-        WORD cmd = TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, NULL);
-        SendMessage(hwnd, WM_COMMAND, cmd, 0);
-        return 0;
-      } else if (lparam == NIN_BALLOONUSERCLICK && notification_cb != NULL) {
-        notification_cb();
+    case WM_TRAY_CALLBACK_MESSAGE: {
+      switch (LOWORD(lparam)) {
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU: {
+          POINT p;
+          GetCursorPos(&p);
+          SetForegroundWindow(hwnd);
+          WORD cmd = (WORD)TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            p.x, p.y, 0, hwnd, NULL);
+          if (cmd) {
+            SendMessage(hwnd, WM_COMMAND, cmd, 0);
+          }
+          // Ensure the menu dismisses properly (MSDN guidance)
+          PostMessage(hwnd, WM_NULL, 0, 0);
+          return 0;
+        }
+
+        case NIN_BALLOONUSERCLICK:
+          if (notification_cb) {
+            notification_cb();
+          }
+          return 0;
       }
       break;
-    case WM_COMMAND:
-      if (wparam >= ID_TRAY_FIRST) {
-        MENUITEMINFO item = {
-          .cbSize = sizeof(MENUITEMINFO),
-          .fMask = MIIM_ID | MIIM_DATA,
-        };
-        if (GetMenuItemInfo(hmenu, wparam, FALSE, &item)) {
-          struct tray_menu *menu = (struct tray_menu *) item.dwItemData;
-          if (menu != NULL && menu->cb != NULL) {
+    }
+    case WM_COMMAND: {
+      if (HIWORD(wparam) == 0) {
+        const UINT cmd_id = LOWORD(wparam);
+        MENUITEMINFOW item_info;
+        memset(&item_info, 0, sizeof(item_info));
+        item_info.cbSize = sizeof(item_info);
+        item_info.fMask = MIIM_DATA | MIIM_STATE;
+        if (GetMenuItemInfoW(hmenu, cmd_id, FALSE, &item_info) && item_info.dwItemData != 0) {
+          struct tray_menu *menu = (struct tray_menu *) item_info.dwItemData;
+          if (menu->checkbox) {
+            menu->checked = !menu->checked;
+            item_info.fMask = MIIM_STATE;
+            item_info.fState = menu->checked ? MFS_CHECKED : 0;
+            SetMenuItemInfoW(hmenu, cmd_id, FALSE, &item_info);
+          }
+          if (menu->cb) {
             menu->cb(menu);
           }
         }
-        return 0;
       }
-      break;
+      return 0;
+    }
   }
 
+  // Handle Explorer restarts: re-add icon, set version, and re-apply state.
   if (msg == wm_taskbarcreated) {
+    nid.uFlags = NIF_MESSAGE | NIF_GUID;
+    nid.uCallbackMessage = WM_TRAY_CALLBACK_MESSAGE; // keep callback current
     Shell_NotifyIconW(NIM_ADD, &nid);
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    if (g_tray) {
+      // Rebuild menu and re-apply state
+      UINT id = ID_TRAY_FIRST;
+      HMENU prevmenu = hmenu;
+      hmenu = _tray_menu(g_tray->menu, &id);
+      if (prevmenu) DestroyMenu(prevmenu);
+
+      extern void tray_update(struct tray *tray);
+      tray_update(g_tray);
+    }
     return 0;
   }
 
@@ -245,10 +297,22 @@ int tray_init(struct tray *tray) {
   memset(&nid, 0, sizeof(nid));
   nid.cbSize = sizeof(NOTIFYICONDATAW);
   nid.hWnd = hwnd;
-  nid.uID = 0;
-  nid.uFlags = NIF_ICON | NIF_MESSAGE;
+  nid.uID = 1; // non-zero id
+  nid.guidItem = kTrayGuid;
+
+  // Add with message callback; icon will be set in tray_update below.
+  nid.uFlags = NIF_MESSAGE | NIF_GUID;
   nid.uCallbackMessage = WM_TRAY_CALLBACK_MESSAGE;
-  Shell_NotifyIconW(NIM_ADD, &nid);
+  if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+    DestroyWindow(hwnd);
+    hwnd = NULL;
+    UnregisterClassA(WC_TRAY_CLASS_NAME, GetModuleHandle(NULL));
+    return -1;
+  }
+
+  // Opt into the modern notify icon behavior for reliable balloon/toast events
+  nid.uVersion = NOTIFYICON_VERSION_4;
+  Shell_NotifyIconW(NIM_SETVERSION, &nid);
 
   tray_update(tray);
   return 0;
@@ -270,44 +334,74 @@ int tray_loop(int blocking) {
 }
 
 void tray_update(struct tray *tray) {
+  g_tray = tray; // remember the last state for re-adding after Explorer restarts
   UINT id = ID_TRAY_FIRST;
   HMENU prevmenu = hmenu;
   hmenu = _tray_menu(tray->menu, &id);
   SendMessage(hwnd, WM_INITMENUPOPUP, (WPARAM) hmenu, 0);
 
   HICON icon = _fetch_icon(tray->icon, REGULAR);
-  HICON largeIcon = tray->notification_icon != 0 ? _fetch_icon(tray->notification_icon, NOTIFICATION) : _fetch_icon(tray->icon, LARGE);
+  
+  // Rebuild flags each update to avoid stale bits carrying over
+  DWORD flags = NIF_MESSAGE | NIF_GUID;
 
   if (icon != NULL) {
     nid.hIcon = icon;
+    flags |= NIF_ICON;
   }
 
-  if (largeIcon != 0) {
-    nid.hBalloonIcon = largeIcon;
-    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
-  }
   if (tray->tooltip != 0 && strlen(tray->tooltip) > 0) {
     MultiByteToWideChar(CP_UTF8, 0, tray->tooltip, -1, nid.szTip, sizeof(nid.szTip) / sizeof(wchar_t));
-    nid.uFlags |= NIF_TIP;
+    flags |= NIF_TIP;
+#ifdef NIF_SHOWTIP
+    // With NOTIFYICON_VERSION_4, standard tooltip can be suppressed unless NIF_SHOWTIP is set.
+    flags |= NIF_SHOWTIP;
+#endif
+  } else {
+    nid.szTip[0] = L'\0';
   }
-  QUERY_USER_NOTIFICATION_STATE notification_state;
-  HRESULT ns = SHQueryUserNotificationState(&notification_state);
-  int can_show_notifications = ns == S_OK && notification_state == QUNS_ACCEPTS_NOTIFICATIONS;
-  if (can_show_notifications == 1 && tray->notification_title != 0 && strlen(tray->notification_title) > 0) {
-    MultiByteToWideChar(CP_UTF8, 0, tray->notification_title, -1, nid.szInfoTitle, sizeof(nid.szInfoTitle) / sizeof(wchar_t));
-    nid.uFlags |= NIF_INFO;
-  } else if ((nid.uFlags & NIF_INFO) == NIF_INFO) {
+
+  // Balloon/toast (legacy surface mapped to Win10+ toasts)
+  const BOOL has_title = (tray->notification_title && tray->notification_title[0]);
+  const BOOL has_text  = (tray->notification_text  && tray->notification_text[0]);
+  if (has_title || has_text) {
+    MultiByteToWideChar(CP_UTF8, 0, tray->notification_title ? tray->notification_title : "", -1, nid.szInfoTitle, sizeof(nid.szInfoTitle) / sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, tray->notification_text ? tray->notification_text : "", -1, nid.szInfo, sizeof(nid.szInfo) / sizeof(wchar_t));
+    nid.dwInfoFlags = NIIF_NONE;
+
+    // Prefer a user-provided notification icon; else fall back to the tray icon.
+    // Use LoadImageA since we have a char* path, matching existing code usage
+    HICON hLarge = NULL;
+    if (tray->notification_icon && tray->notification_icon[0]) {
+      hLarge = (HICON)LoadImageA(NULL, tray->notification_icon, IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXICON) * 2,
+                                 GetSystemMetrics(SM_CYICON) * 2,
+                                 LR_LOADFROMFILE);
+    }
+    if (!hLarge && nid.hIcon) {
+      hLarge = nid.hIcon;
+    }
+#if defined(NIIF_LARGE_ICON)
+    if (hLarge) {
+      nid.hBalloonIcon = hLarge;
+      nid.dwInfoFlags  = NIIF_USER | NIIF_LARGE_ICON;
+    }
+#endif
+    flags |= NIF_INFO;
+  } else {
+    // Clear any previous info text to avoid the shell re-showing old balloons
     nid.szInfoTitle[0] = L'\0';
+    nid.szInfo[0]      = L'\0';
+    nid.dwInfoFlags    = NIIF_NONE;
   }
-  if (can_show_notifications == 1 && tray->notification_text != 0 && strlen(tray->notification_text) > 0) {
-    MultiByteToWideChar(CP_UTF8, 0, tray->notification_text, -1, nid.szInfo, sizeof(nid.szInfo) / sizeof(wchar_t));
-  } else if ((nid.uFlags & NIF_INFO) == NIF_INFO) {
-    nid.szInfo[0] = L'\0';
-  }
-  if (can_show_notifications == 1 && tray->notification_cb != NULL) {
+
+  // Keep the callback up-to-date regardless of Focus Assist state
+  if (tray->notification_cb != NULL) {
     notification_cb = tray->notification_cb;
   }
 
+  // Apply the freshly computed flags for this modification (prevents stale NIF_* carry-over)
+  nid.uFlags = flags;
   Shell_NotifyIconW(NIM_MODIFY, &nid);
 
   if (prevmenu != NULL) {
